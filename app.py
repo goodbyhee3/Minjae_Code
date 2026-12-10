@@ -8,6 +8,7 @@ import sqlite3
 import json
 import os
 import re
+import uuid
 from datetime import datetime
 
 # ------------------------------------------------------------------------------
@@ -59,16 +60,32 @@ def init_db():
             FOREIGN KEY (kanji_id) REFERENCES kanji(id)
         )
     ''')
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='favorites'")
+    if cursor.fetchone():
+        fav_cols = [r[1] for r in cursor.execute("PRAGMA table_info(favorites)").fetchall()]
+        if "user_id" not in fav_cols:
+            cursor.execute("DROP TABLE favorites")
+
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS favorites (
-            kanji_id INTEGER PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            kanji_id INTEGER NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (user_id, kanji_id),
             FOREIGN KEY (kanji_id) REFERENCES kanji(id)
         )
     ''')
+
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='search_history'")
+    if cursor.fetchone():
+        hist_cols = [r[1] for r in cursor.execute("PRAGMA table_info(search_history)").fetchall()]
+        if "user_id" not in hist_cols:
+            cursor.execute("DROP TABLE search_history")
+
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS search_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
             query TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -239,36 +256,83 @@ def get_all_kanji(jlpt_filter="전체"):
     conn.close()
     return rows
 
+def get_visitor_uid():
+    try:
+        if "visitor_uid" not in st.session_state:
+            cookie_uid = ""
+            try:
+                cookie_uid = st.context.cookies.get("kanjinote_uid", "")
+            except Exception:
+                cookie_uid = ""
+            if cookie_uid and re.fullmatch(r"[a-f0-9]{32}", cookie_uid):
+                st.session_state.visitor_uid = cookie_uid
+            else:
+                st.session_state.visitor_uid = uuid.uuid4().hex
+        return st.session_state.visitor_uid
+    except Exception:
+        return "default_cli_user"
+
+def sync_visitor_cookie():
+    uid = get_visitor_uid()
+    try:
+        existing_cookie = st.context.cookies.get("kanjinote_uid", "")
+    except Exception:
+        existing_cookie = ""
+    if existing_cookie != uid:
+        st.components.v1.html(
+            f"""
+            <script>
+                (function() {{
+                    var uid = "{uid}";
+                    var maxAge = 60 * 60 * 24 * 365;
+                    var isHttps = window.location.protocol === "https:";
+                    var secure = isHttps ? "; SameSite=None; Secure" : "; SameSite=Lax";
+                    try {{
+                        window.parent.document.cookie = "kanjinote_uid=" + uid + "; path=/; max-age=" + maxAge + secure;
+                    }} catch (e) {{}}
+                    try {{
+                        document.cookie = "kanjinote_uid=" + uid + "; path=/; max-age=" + maxAge + secure;
+                    }} catch (e) {{}}
+                }})();
+            </script>
+            """,
+            height=0,
+        )
+
 def is_favorite(kanji_id):
+    uid = get_visitor_uid()
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute('SELECT 1 FROM favorites WHERE kanji_id = ?', (kanji_id,))
+    cursor.execute('SELECT 1 FROM favorites WHERE user_id = ? AND kanji_id = ?', (uid, kanji_id))
     fav = cursor.fetchone() is not None
     conn.close()
     return fav
 
 def toggle_favorite(kanji_id):
+    uid = get_visitor_uid()
     conn = get_db()
     cursor = conn.cursor()
     if is_favorite(kanji_id):
-        cursor.execute('DELETE FROM favorites WHERE kanji_id = ?', (kanji_id,))
+        cursor.execute('DELETE FROM favorites WHERE user_id = ? AND kanji_id = ?', (uid, kanji_id))
         fav_status = False
     else:
-        cursor.execute('INSERT OR IGNORE INTO favorites (kanji_id) VALUES (?)', (kanji_id,))
+        cursor.execute('INSERT OR IGNORE INTO favorites (user_id, kanji_id) VALUES (?, ?)', (uid, kanji_id))
         fav_status = True
     conn.commit()
     conn.close()
     return fav_status
 
 def get_favorites():
+    uid = get_visitor_uid()
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute('''
         SELECT k.*, f.created_at as fav_created_at 
         FROM favorites f
         JOIN kanji k ON f.kanji_id = k.id
+        WHERE f.user_id = ?
         ORDER BY f.created_at DESC
-    ''')
+    ''', (uid,))
     rows = [dict(r) for r in cursor.fetchall()]
     conn.close()
     return rows
@@ -277,33 +341,37 @@ def add_search_history(query):
     query = query.strip()
     if not query:
         return
+    uid = get_visitor_uid()
     conn = get_db()
     cursor = conn.cursor()
-    # Remove existing identical query to keep only most recent
-    cursor.execute('DELETE FROM search_history WHERE query = ?', (query,))
-    cursor.execute('INSERT INTO search_history (query) VALUES (?)', (query,))
+    # Remove existing identical query for this user to keep only most recent
+    cursor.execute('DELETE FROM search_history WHERE user_id = ? AND query = ?', (uid, query))
+    cursor.execute('INSERT INTO search_history (user_id, query) VALUES (?, ?)', (uid, query))
     conn.commit()
     conn.close()
 
 def get_search_history(limit=10):
+    uid = get_visitor_uid()
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute('SELECT * FROM search_history ORDER BY id DESC LIMIT ?', (limit,))
+    cursor.execute('SELECT * FROM search_history WHERE user_id = ? ORDER BY id DESC LIMIT ?', (uid, limit))
     rows = [dict(r) for r in cursor.fetchall()]
     conn.close()
     return rows
 
 def delete_search_history_item(history_id):
+    uid = get_visitor_uid()
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute('DELETE FROM search_history WHERE id = ?', (history_id,))
+    cursor.execute('DELETE FROM search_history WHERE id = ? AND user_id = ?', (history_id, uid))
     conn.commit()
     conn.close()
 
 def clear_all_search_history():
+    uid = get_visitor_uid()
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute('DELETE FROM search_history')
+    cursor.execute('DELETE FROM search_history WHERE user_id = ?', (uid,))
     conn.commit()
     conn.close()
 
@@ -793,11 +861,12 @@ with st.sidebar:
     st.markdown("---")
     
     # DB 통계
+    visitor_uid = get_visitor_uid()
     conn = get_db()
     c = conn.cursor()
     c.execute("SELECT COUNT(*) FROM kanji")
     total_k = c.fetchone()[0]
-    c.execute("SELECT COUNT(*) FROM favorites")
+    c.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (visitor_uid,))
     total_fav = c.fetchone()[0]
     conn.close()
     
@@ -809,6 +878,7 @@ with st.sidebar:
         • 획순 애니메이션 지원: <b>100%</b>
     </div>
     """, unsafe_allow_html=True)
+    sync_visitor_cookie()
 
 # ------------------------------------------------------------------------------
 # 6. 화면별 렌더링 로직
