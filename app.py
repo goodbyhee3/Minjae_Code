@@ -676,9 +676,65 @@ if "browse_jlpt_choice" not in st.session_state:
     st.session_state.browse_jlpt_choice = "전체"
 if "browse_stroke_sort" not in st.session_state:
     st.session_state.browse_stroke_sort = "획수 적은 순"
+if "active_jlpt_level" not in st.session_state:
+    st.session_state.active_jlpt_level = "N5"
+if "detail_nav_list" not in st.session_state:
+    st.session_state.detail_nav_list = []
 
-def view_kanji_detail(kanji_id, from_view=None):
+QUICK_RECOMMENDATIONS = {
+    "N5": [("水", "물 수"), ("生", "날 생"), ("日", "날 일"), ("月", "달 월")],
+    "N4": [("春", "봄 춘"), ("海", "바다 해"), ("空", "빌 공"), ("心", "마음 심")],
+    "N3": [("愛", "사랑 애"), ("夢", "꿈 몽"), ("感", "느낄 감"), ("晴", "갤 청")],
+    "N2": [("経", "지날 경"), ("規", "법 규"), ("観", "볼 관"), ("術", "재주 술")],
+    "N1": [("魅", "도깨비 매"), ("潔", "깨끗할 결"), ("鑑", "거울 감"), ("顕", "나타날 현")],
+}
+
+def set_active_jlpt_level(jlpt_level):
+    if jlpt_level in ("N5", "N4", "N3", "N2", "N1"):
+        st.session_state.active_jlpt_level = jlpt_level
+
+def get_quick_recommendations(jlpt_level):
+    level = jlpt_level if jlpt_level in QUICK_RECOMMENDATIONS else "N5"
+    curated = QUICK_RECOMMENDATIONS[level]
+    conn = get_db()
+    cursor = conn.cursor()
+    chars = [c for c, _ in curated]
+    placeholders = ",".join("?" for _ in chars)
+    cursor.execute(
+        f"SELECT character, korean_full FROM kanji WHERE jlpt = ? AND character IN ({placeholders})",
+        (level, *chars),
+    )
+    found = {row["character"]: row["korean_full"] for row in cursor.fetchall()}
+    items = [(c, found[c]) for c, _ in curated if c in found]
+    if len(items) < 4:
+        cursor.execute(
+            "SELECT character, korean_full FROM kanji WHERE jlpt = ? ORDER BY strokes ASC, id ASC LIMIT 4",
+            (level,),
+        )
+        for row in cursor.fetchall():
+            if all(existing[0] != row["character"] for existing in items):
+                items.append((row["character"], row["korean_full"]))
+            if len(items) == 4:
+                break
+    conn.close()
+    return items[:4]
+
+def view_kanji_detail(kanji_id, from_view=None, nav_items=None):
     st.session_state.selected_kanji_id = kanji_id
+    kanji_meta = get_kanji_by_id(kanji_id)
+    if kanji_meta:
+        set_active_jlpt_level(kanji_meta.get("jlpt"))
+    if nav_items is not None:
+        st.session_state.detail_nav_list = [
+            {
+                "id": item["id"],
+                "character": item["character"],
+                "korean_full": item["korean_full"],
+            }
+            for item in nav_items
+        ]
+    elif st.session_state.current_view != "detail":
+        st.session_state.detail_nav_list = []
     if from_view:
         st.session_state.previous_view = from_view
     elif st.session_state.current_view != "detail":
@@ -691,6 +747,7 @@ def go_back_to_previous():
         prev = "search"
     st.session_state.current_view = prev
     st.session_state.selected_kanji_id = None
+    st.session_state.detail_nav_list = []
 
 # ------------------------------------------------------------------------------
 # 5. 사이드바 (Navigation & Filters)
@@ -701,24 +758,33 @@ with st.sidebar:
     st.markdown("---")
     
     menu_options = ["🔍 통합 검색", "⭐ 즐겨찾기", "🕒 최근 검색 기록", "📖 급수별 단어장"]
-    tab_mapping = {"search": 0, "favorites": 1, "history": 2, "browse": 3}
+    view_to_menu = {
+        "search": "🔍 통합 검색",
+        "favorites": "⭐ 즐겨찾기",
+        "history": "🕒 최근 검색 기록",
+        "browse": "📖 급수별 단어장",
+    }
+    menu_to_view = {v: k for k, v in view_to_menu.items()}
     active_screen = st.session_state.current_view if st.session_state.current_view != "detail" else st.session_state.get("previous_view", "search")
-    current_idx = tab_mapping.get(active_screen, 0)
-    
+
+    if "nav_radio" not in st.session_state or st.session_state.nav_radio not in menu_options:
+        st.session_state.nav_radio = view_to_menu.get(active_screen, "🔍 통합 검색")
+
+    def on_nav_change():
+        selected_view = menu_to_view.get(st.session_state.nav_radio, "search")
+        st.session_state.current_view = selected_view
+        st.session_state.selected_kanji_id = None
+        st.session_state.previous_view = selected_view
+
     menu = st.radio(
         "메뉴 선택",
         menu_options,
-        index=current_idx
+        key="nav_radio",
+        on_change=on_nav_change,
     )
-    
-    selected_view = {
-        "🔍 통합 검색": "search",
-        "⭐ 즐겨찾기": "favorites",
-        "🕒 최근 검색 기록": "history",
-        "📖 급수별 단어장": "browse"
-    }.get(menu, "search")
-    
-    if selected_view != active_screen:
+
+    selected_view = menu_to_view.get(menu, "search")
+    if st.session_state.current_view != "detail" and selected_view != st.session_state.current_view:
         st.session_state.current_view = selected_view
         st.session_state.selected_kanji_id = None
         st.session_state.previous_view = selected_view
@@ -776,6 +842,29 @@ if st.session_state.current_view == "detail" and st.session_state.selected_kanji
                 else:
                     st.toast(f"'{k['character']}' 한자를 즐겨찾기에서 해제했습니다.")
                 st.rerun()
+
+        # Previous / Next Kanji Navigation within the current list
+        nav_list = st.session_state.get("detail_nav_list", [])
+        nav_idx = next((i for i, item in enumerate(nav_list) if item["id"] == k["id"]), -1)
+        if nav_idx != -1 and len(nav_list) > 1:
+            prev_item = nav_list[nav_idx - 1] if nav_idx > 0 else None
+            next_item = nav_list[nav_idx + 1] if nav_idx < len(nav_list) - 1 else None
+            col_prev, col_pos, col_next = st.columns([2, 1, 2])
+            with col_prev:
+                prev_label = f"◀ 이전: {prev_item['character']} ({prev_item['korean_full']})" if prev_item else "◀ 이전 한자 없음"
+                if st.button(prev_label, key=f"btn_prev_kanji_{k['id']}", disabled=prev_item is None, use_container_width=True):
+                    view_kanji_detail(prev_item["id"], from_view=st.session_state.get("previous_view"), nav_items=nav_list)
+                    st.rerun()
+            with col_pos:
+                st.markdown(
+                    f"<div style='text-align: center; padding-top: 8px; font-size: 13px; font-weight: 600; color: #64748B;'>{nav_idx + 1} / {len(nav_list)}</div>",
+                    unsafe_allow_html=True,
+                )
+            with col_next:
+                next_label = f"다음: {next_item['character']} ({next_item['korean_full']}) ▶" if next_item else "다음 한자 없음 ▶"
+                if st.button(next_label, key=f"btn_next_kanji_{k['id']}", disabled=next_item is None, use_container_width=True):
+                    view_kanji_detail(next_item["id"], from_view=st.session_state.get("previous_view"), nav_items=nav_list)
+                    st.rerun()
 
         # Kanji Hero Section
         st.markdown(f"""
@@ -863,18 +952,25 @@ elif st.session_state.current_view == "search":
         key=f"search_input_{st.session_state.search_input_key}"
     )
 
-    # Quick search suggestions (4개로 축소 및 클릭 시 검색창에 한자 입력)
-    st.markdown("<span style='font-size: 13px; color: #475569; font-weight: 600;'>⚡ 빠른 검색 추천:</span>", unsafe_allow_html=True)
-    quick_items = [
-        ("水", "물 수"),
-        ("生", "날 생"),
-        ("日", "날 일"),
-        ("月", "달 월")
-    ]
+    stripped_query = query.strip()
+    results = []
+    if stripped_query:
+        add_search_history(stripped_query)
+        results = search_kanji(stripped_query)
+        if results:
+            set_active_jlpt_level(results[0].get("jlpt"))
+
+    # Quick search suggestions (사용자 급수에 맞춘 추천 한자 4개 표시)
+    active_level = st.session_state.get("active_jlpt_level", "N5")
+    st.markdown(
+        f"<span style='font-size: 13px; color: #475569; font-weight: 600;'>⚡ 빠른 검색 추천 (JLPT {active_level} 맞춤):</span>",
+        unsafe_allow_html=True,
+    )
+    quick_items = get_quick_recommendations(active_level)
     chip_cols = st.columns(4)
     for idx, (char, hun) in enumerate(quick_items):
         with chip_cols[idx]:
-            if st.button(f"{char} ({hun})", key=f"quick_chip_{idx}", use_container_width=True):
+            if st.button(f"{char} ({hun})", key=f"quick_chip_{active_level}_{idx}", use_container_width=True):
                 st.session_state.search_query_input = char
                 st.session_state.search_input_key += 1
                 st.session_state.current_view = "search"
@@ -884,9 +980,7 @@ elif st.session_state.current_view == "search":
     st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
 
     # Search Execution
-    if query.strip():
-        add_search_history(query.strip())
-        results = search_kanji(query.strip())
+    if stripped_query:
         
         st.markdown(f"**'{query}'** 검색 결과: **총 {len(results)}건**")
         
@@ -951,7 +1045,7 @@ elif st.session_state.current_view == "search":
                     st.markdown(card_html, unsafe_allow_html=True)
                 with c3:
                     if st.button("상세보기 ➔", key=f"btn_detail_{item['id']}"):
-                        view_kanji_detail(item['id'])
+                        view_kanji_detail(item['id'], from_view="search", nav_items=results)
                         st.rerun()
                 st.markdown("<hr style='margin: 8px 0; border: 0; border-top: 1px solid #F1F5F9;'>", unsafe_allow_html=True)
 
@@ -1001,7 +1095,7 @@ elif st.session_state.current_view == "search":
                 </div>
                 """, unsafe_allow_html=True)
                 if st.button("보기", key=f"btn_grid_{item['id']}"):
-                    view_kanji_detail(item['id'])
+                    view_kanji_detail(item['id'], from_view="search", nav_items=n5_list)
                     st.rerun()
 
 # [즐겨찾기 화면]
@@ -1047,7 +1141,7 @@ elif st.session_state.current_view == "favorites":
                 """, unsafe_allow_html=True)
             with c3:
                 if st.button("학습하기", key=f"fav_view_{item['id']}"):
-                    view_kanji_detail(item['id'], from_view="favorites")
+                    view_kanji_detail(item['id'], from_view="favorites", nav_items=favs)
                     st.rerun()
             with c4:
                 if st.button("삭제", key=f"fav_del_{item['id']}"):
@@ -1092,6 +1186,7 @@ elif st.session_state.current_view == "history":
                     st.session_state.search_query_input = h['query']
                     st.session_state.search_input_key += 1
                     st.session_state.current_view = "search"
+                    st.session_state.nav_radio = "🔍 통합 검색"
                     st.rerun()
             with ch3:
                 if st.button("✕", key=f"del_h_{h['id']}", help="기록 삭제"):
@@ -1105,28 +1200,40 @@ elif st.session_state.current_view == "browse":
     st.markdown("<p style='font-size: 13px; color: #64748B;'>JLPT 급수별 또는 획수별로 한자를 체계적으로 학습해 보세요.</p>", unsafe_allow_html=True)
     
     jlpt_options = ["전체", "N5", "N4", "N3", "N2", "N1"]
-    current_jlpt = st.session_state.get("browse_jlpt_choice", "전체")
-    jlpt_idx = jlpt_options.index(current_jlpt) if current_jlpt in jlpt_options else 0
-    
     sort_options = ["획수 적은 순", "획수 많은 순", "한자 가나다순"]
-    current_sort = st.session_state.get("browse_stroke_sort", "획수 적은 순")
-    sort_idx = sort_options.index(current_sort) if current_sort in sort_options else 0
-    
+
+    if "browse_jlpt_selectbox" not in st.session_state or st.session_state.browse_jlpt_selectbox not in jlpt_options:
+        saved_jlpt = st.session_state.get("browse_jlpt_choice", "전체")
+        st.session_state.browse_jlpt_selectbox = saved_jlpt if saved_jlpt in jlpt_options else "전체"
+
+    if "browse_sort_selectbox" not in st.session_state or st.session_state.browse_sort_selectbox not in sort_options:
+        saved_sort = st.session_state.get("browse_stroke_sort", "획수 적은 순")
+        st.session_state.browse_sort_selectbox = saved_sort if saved_sort in sort_options else "획수 적은 순"
+
+    def on_browse_jlpt_change():
+        choice = st.session_state.browse_jlpt_selectbox
+        st.session_state.browse_jlpt_choice = choice
+        set_active_jlpt_level(choice)
+
+    def on_browse_sort_change():
+        st.session_state.browse_stroke_sort = st.session_state.browse_sort_selectbox
+
     col_filter1, col_filter2 = st.columns(2)
     with col_filter1:
         jlpt_choice = st.selectbox(
             "JLPT 급수 필터",
             jlpt_options,
-            index=jlpt_idx,
-            key="browse_jlpt_selectbox"
+            key="browse_jlpt_selectbox",
+            on_change=on_browse_jlpt_change,
         )
         st.session_state.browse_jlpt_choice = jlpt_choice
+        set_active_jlpt_level(jlpt_choice)
     with col_filter2:
         stroke_sort = st.selectbox(
             "정렬 순서",
             sort_options,
-            index=sort_idx,
-            key="browse_sort_selectbox"
+            key="browse_sort_selectbox",
+            on_change=on_browse_sort_change,
         )
         st.session_state.browse_stroke_sort = stroke_sort
         
@@ -1155,6 +1262,6 @@ elif st.session_state.current_view == "browse":
             </div>
             """, unsafe_allow_html=True)
             if st.button("상세보기", key=f"browse_btn_{item['id']}"):
-                view_kanji_detail(item['id'], from_view="browse")
+                view_kanji_detail(item['id'], from_view="browse", nav_items=kanji_list)
                 st.rerun()
 
